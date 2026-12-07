@@ -9,8 +9,10 @@
 #include <linux/minmax.h>
 #include <linux/netdevice.h>
 #include <linux/seq_file.h>
+#include <linux/uaccess.h>
 #include <net/netlink.h>
 
+#include "airoha-xpon-gpon.h"
 #include "airoha-xpon-private.h"
 #include "airoha-xpon-epon.h"
 
@@ -109,7 +111,7 @@ int airoha_xpon_put_status(struct sk_buff *reply, struct airoha_xpon *xpon)
 		                                  "unknown" };
 	struct airoha_pon_frontend_diagnostics optics = {};
 	struct nlattr *group;
-	bool epon, active_epon;
+	bool epon, active_epon, gpon;
 	int optics_error, ret = -EMSGSIZE;
 
 	/* Read I2C telemetry outside the line-state lock used by protocol IRQs. */
@@ -121,6 +123,9 @@ int airoha_xpon_put_status(struct sk_buff *reply, struct airoha_xpon *xpon)
 	epon = airoha_xpon_mode_is_epon(xpon->active_mode_valid ?
 	                                        xpon->active_mode :
 	                                        xpon->configured_mode);
+
+	gpon = (xpon->active_mode_valid ? xpon->active_mode :
+		 xpon->configured_mode) == AIROHA_XPON_MODE_GPON;
 
 	group = nla_nest_start(reply, AIROHA_XPON_ATTR_LINE);
 	if (!group)
@@ -145,9 +150,14 @@ int airoha_xpon_put_status(struct sk_buff *reply, struct airoha_xpon *xpon)
 		goto out;
 	if (nla_put_u8(reply, XPON_LINE_OPTICAL_SIGNAL, xpon->optical_signal))
 		goto out;
+	if (xpon->gpon_base && nla_put_u8(reply, XPON_LINE_GPON_SUPPORTED, 1))
+		goto out;
 	if (nla_put_u8(reply, XPON_LINE_RX_ACTIVE, xpon->rx_active))
 		goto out;
-	if (!epon &&
+	if (gpon && nla_put_u8(reply, XPON_LINE_PHY_READY,
+			      airoha_xpon_gpon_synced(xpon)))
+		goto out;
+	if (!epon && !gpon &&
 	    nla_put_u8(reply, XPON_LINE_PHY_READY,
 	               xpon->rx_active &&
 	                       !!(airoha_pon_phy_read(
@@ -157,6 +167,7 @@ int airoha_xpon_put_status(struct sk_buff *reply, struct airoha_xpon *xpon)
 	if (nla_put_string(
 		    reply, XPON_LINE_XGTC_SYNC,
 		    epon ? "not-applicable" :
+		    gpon ? (airoha_xpon_gpon_synced(xpon) ? "in-sync" : "hunt") :
 		    !xpon->rx_active ?
 			   "hunt" :
 			   airoha_xgpon_sync_name(FIELD_GET(
@@ -384,6 +395,8 @@ static int pon_frontend_debug_show(struct seq_file *m, void *unused)
 	if (!ret) {
 		seq_printf(m, "tx_gate_enabled: %d\n",
 		           diagnostics.tx_gate_enabled);
+		seq_printf(m, "tx_path_ready: %d\n",
+		           airoha_pon_frontend_tx_ready(xpon->frontend));
 		if (diagnostics.valid & AIROHA_PON_FRONTEND_DIAG_TEMPERATURE)
 			seq_printf(m, "temperature_8472: 0x%04x\n",
 			           (u16)diagnostics.temperature);
@@ -604,6 +617,7 @@ static int pon_registration_debug_show(struct seq_file *m, void *unused)
 			"sync_losses: %u\n"
 			"recoveries: %u\n"
 			"full_reinitializations: %u\n"
+			"frontend_reloads: %u\n"
 			"registered_lifetime_ms: %u\n"
 			"last_registration_lifetime_ms: %u\n"
 			"last_register_status: 0x%08x\n",
@@ -617,6 +631,7 @@ static int pon_registration_debug_show(struct seq_file *m, void *unused)
 			xpon->epon.mpcp_timeout_count,
 			xpon->epon.sync_loss_count, xpon->epon.recovery_count,
 			xpon->epon.full_reinit_count,
+			xpon->epon.frontend_reset_count,
 			xpon->epon.registered_since ?
 				jiffies_to_msecs(jiffies -
 		                                 xpon->epon.registered_since) :
@@ -644,6 +659,44 @@ static int pon_registration_debug_show(struct seq_file *m, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(pon_registration_debug);
 
+/*
+ * One forced TX-lane recovery, used to exercise the path on a healthy line
+ * instead of waiting for a wedge:
+ *
+ *   echo 1 > .../recover_tx   re-arm the burst path (stage 1)
+ *   echo 2 > .../recover_tx   reload the frontend firmware (stage 2)
+ */
+static ssize_t pon_recover_tx_write(struct file *file,
+                                    const char __user *user_buf, size_t count,
+                                    loff_t *offset)
+{
+	struct airoha_xpon *xpon = file->private_data;
+	char input[8];
+
+	if (!count || count >= sizeof(input))
+		return -EINVAL;
+	if (copy_from_user(input, user_buf, count))
+		return -EFAULT;
+	input[count] = '\0';
+
+	if (input[0] == '2')
+		WRITE_ONCE(xpon->epon.frontend_reload_forced, true);
+	else if (input[0] == '1' || input[0] == 'y' || input[0] == 'Y')
+		WRITE_ONCE(xpon->epon.frontend_reset_forced, true);
+	else
+		return -EINVAL;
+
+	mod_delayed_work(system_wq, &xpon->link_work, 0);
+	return count;
+}
+
+static const struct file_operations pon_recover_tx_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = pon_recover_tx_write,
+	.llseek = noop_llseek,
+};
+
 void airoha_xpon_debugfs_init(struct airoha_xpon *xpon)
 {
 	char name[64];
@@ -665,6 +718,8 @@ void airoha_xpon_debugfs_init(struct airoha_xpon *xpon)
 	                    &pon_registration_debug_fops);
 	debugfs_create_file("datapath", 0400, xpon->debug_dir, xpon,
 	                    &pon_datapath_debug_fops);
+	debugfs_create_file("recover_tx", 0200, xpon->debug_dir, xpon,
+	                    &pon_recover_tx_fops);
 }
 
 void airoha_xpon_debugfs_remove(struct airoha_xpon *xpon)
