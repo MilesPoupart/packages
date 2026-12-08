@@ -6,6 +6,7 @@
 
 const status = rpc.declare({ object: 'fttr-setup', method: 'status', nobatch: true });
 const apply = rpc.declare({ object: 'fttr-setup', method: 'apply', params: [ 'serial' ] });
+const applyAll = rpc.declare({ object: 'fttr-setup', method: 'apply_all', params: [ 'serials' ] });
 const rename = rpc.declare({ object: 'fttr-setup', method: 'rename', params: [ 'serial', 'name' ] });
 const saveDhcp = rpc.declare({
 	object: 'fttr-setup', method: 'save_dhcp',
@@ -17,6 +18,8 @@ const pages = {
 	fiber: _('Module Information')
 };
 const errors = {
+	zte_mesh_unavailable: _('The ZTE Mesh controller is not enabled.'),
+	zte_mesh_sync_failed: _('ZTE Mesh synchronization failed. Check the controller service.'),
 	service_unavailable: _('The FTTR service is unavailable.'),
 	device_offline: _('The sub-router is offline.'),
 	unsupported_device: _('Configure this sub-router in the advanced FTTR interface first.'),
@@ -31,6 +34,9 @@ const errors = {
 	sync_failed: _('Wi-Fi settings were saved. The FTTR service could not start synchronization.')
 };
 const syncStates = {
+	mesh_name_match: _('Wi-Fi names synchronized (Mesh)'),
+	mesh_drift: _('Wi-Fi names differ (Mesh)'),
+	mesh_waiting: _('Waiting for Mesh report'),
 	verified: _('Sync successful √'),
 	accepted_unverified: _('Waiting for verification'),
 	waiting_management: _('Waiting for management connection'),
@@ -42,12 +48,8 @@ const syncStates = {
 const pushConfigLabel = _('Push Configuration');
 const syncAllLabel = _('Sync All Sub-routers');
 
-function card(title, body, action) {
-	const heading = E('h3', {}, title);
-	return E('section', { class: 'fttr-card' }, [
-		action ? E('div', { class: 'fttr-card-header' }, [ heading, action ]) : heading,
-		body
-	]);
+function card(title, body) {
+	return E('section', { class: 'fttr-card' }, [ E('h3', {}, title), body ]);
 }
 
 function point(label, value) {
@@ -110,7 +112,20 @@ function deviceTable(data, action, editName) {
 	}, syncAllLabel);
 	syncAll.disabled = !online.length || !!action.busy ||
 		online.some(router => action.operations.has(router.serial));
+	const section = E('section', { class: 'fttr-card' });
+	const heading = E('h3', {}, _('Sub-router List'));
+	if (!routers.length) {
+		section.append(
+			E('div', { class: 'fttr-card-header' }, [ heading, syncAll ]),
+			E('p', {}, _('No sub-router detected.'))
+		);
+		return section;
+	}
 	const table = E('table', { class: 'table' }, [
+		E('tr', { class: 'fttr-device-table-header' }, [
+			E('td', { colspan: 6 }, heading),
+			E('td', { class: 'fttr-device-action' }, syncAll)
+		]),
 		E('tr', { class: 'tr table-titles' }, [
 			_('Sub-router'), _('FTTR Device Name'), _('Status'), _('Optical RX'), _('IP Address'), _('Wi-Fi Sync'), _('Action')
 		].map(label => E('th', { class: 'th' }, label)))
@@ -124,7 +139,10 @@ function deviceTable(data, action, editName) {
 			router.ssids?.length && router.ssids.every(item => item.current && item.state === 'verified'));
 		const failed = router.phase === 'completed' && router.ssids?.find(item =>
 			item.current && ['failed', 'blocked', 'unknown'].includes(item.state));
-		const sync = waiting ? syncStates.pending : verified ? syncStates.verified :
+		const waitingForManagement = (waiting ? requested === router.operation : !verified && !failed) &&
+			['waiting_management', 'stale_management'].includes(router.sync);
+		const sync = waitingForManagement ? syncStates.waiting_management :
+			waiting ? syncStates.pending : verified ? syncStates.verified :
 			failed ? syncStates.attention_required :
 			(syncStates[router.sync] || (configured ? _('Waiting to sync') : _('Not configured')));
 		const button = E('button', {
@@ -143,12 +161,15 @@ function deviceTable(data, action, editName) {
 			E('td', { class: 'td' }, badge(router.online)),
 			E('td', { class: 'td' }, power(router.rx)),
 			E('td', { class: 'td' }, router.ip || '—'),
-			E('td', { class: 'td', 'aria-live': 'polite' }, sync),
-			E('td', { class: 'td' }, button)
+			E('td', { class: 'td', 'aria-live': 'polite', title: router.sync_source == 'zte_mesh' ? _('Reported SSID names only; passwords are not read back.') : '' }, waitingForManagement ?
+				E('span', { class: 'fttr-management-wait' }, [
+					sync, E('span', { class: 'fttr-management-spinner', 'aria-hidden': 'true' })
+				]) : sync),
+			E('td', { class: 'td fttr-device-action' }, button)
 		]));
 	}
-	return card(_('Sub-router List'), routers.length ? E('div', { class: 'fttr-scroll' }, table) :
-		E('p', {}, _('No sub-router detected.')), syncAll);
+	section.appendChild(E('div', { class: 'fttr-scroll' }, table));
+	return section;
 }
 
 function summary(data) {
@@ -449,14 +470,15 @@ return view.extend({
 						if (data)
 							render(data);
 						feedback.replaceChildren();
+						let response;
+						try {
+							response = all ? await applyAll(routers.map(router => router.serial)) :
+								await apply(routers[0].serial);
+						} catch (error) {
+							response = { error: 'sync_failed' };
+						}
 						for (const router of routers) {
-							let result;
-							try {
-								// The RPC saves and reloads the shared FTTR configuration.
-								result = await apply(router.serial);
-							} catch (error) {
-								result = { error: 'sync_failed' };
-							}
+							const result = all ? response?.results?.[router.serial.toUpperCase()] ?? response : response;
 							if (result?.started && result.operation) {
 								synchronize.operations.set(router.serial, result.operation);
 							} else {
@@ -505,7 +527,7 @@ return view.extend({
 		setTimeout(refresh, 0);
 		poll.add(refresh, 10);
 		return E('div', { class: 'fttr-simple' }, [
-			E('link', { rel: 'stylesheet', href: L.resource('fttr-setup/ports.css') + '?v=13' }),
+			E('link', { rel: 'stylesheet', href: L.resource('fttr-setup/ports.css') + '?v=17' }),
 			E('h2', {}, _('FTTR Setup')),
 			pageLabel,
 			feedback, freshness, pane
