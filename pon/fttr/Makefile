@@ -2,13 +2,19 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=openwrt-fttr
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=8
+PKG_RELEASE:=9
 PKG_LICENSE:=Apache-2.0
 PKG_URL:=https://github.com/LazuliKao/openwrt-fttr/tree/main/fttr
 
 PKG_BUILD_DEPENDS:=rust/host
 PKG_BUILD_PARALLEL:=1
 PKG_CONFIG_DEPENDS:=CONFIG_FTTR_PLATFORM_H3C_HM2004_DU CONFIG_FTTR_PLATFORM_FIBERHOME_AN4475_G2 CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1 CONFIG_FTTR_DEVICE_HL202 CONFIG_FTTR_DEVICE_HWTC CONFIG_FTTR_DEVICE_STAR CONFIG_FTTR_DEVICE_ZTE CONFIG_FTTR_DEVICE_SCTY CONFIG_FTTR_DEVICE_FIBERHOME CONFIG_FTTR_DEVICE_REALTEK CONFIG_FTTR_ACS CONFIG_FTTR_ACS_BRIDGE CONFIG_FTTR_MQTT CONFIG_FTTR_MQTT_BRIDGE CONFIG_FTTR_NPU CONFIG_FTTR_MIMALLOC
+
+# Only trees with the Airoha BSP PPE module can select it.
+SCAN_DEPS = $(TOPDIR)/package/kernel/linux/modules/netdevices.mk
+ifneq ($(shell grep -s '^define KernelPackage/airoha-an7581-ppe$$' $(SCAN_DEPS)),)
+FTTR_PPE_DEPENDS:=+FTTR_NPU&&FTTR_PLATFORM_H3C_HM2004_DU&&LINUX_5_4:kmod-airoha-an7581-ppe
+endif
 
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
@@ -18,7 +24,13 @@ define Package/openwrt-fttr
   CATEGORY:=Network
   SUBMENU:=PON
   TITLE:=OpenWrt FTTR controller and device management tools
-  DEPENDS:=$(RUST_ARCH_DEPENDS) +FTTR_PLATFORM_H3C_HM2004_DU:kmod-h3c-fmcs +FTTR_PLATFORM_FIBERHOME_AN4475_G2:kmod-fiberhome-fsl +FTTR_PLATFORM_FIBERHOME_AN4475_G2:ip-full +FTTR_NPU&&FTTR_PLATFORM_H3C_HM2004_DU:airoha-en7581-npu-firmware +FTTR_NPU&&FTTR_PLATFORM_FIBERHOME_AN4475_G2:airoha-en7581-mt7996-npu-firmware +libuci +uci +ubus +firewall4 +dnsmasq
+  DEPENDS:=$(RUST_ARCH_DEPENDS) \
+	+FTTR_PLATFORM_H3C_HM2004_DU:kmod-h3c-fmcs \
+	+FTTR_PLATFORM_FIBERHOME_AN4475_G2:kmod-fiberhome-fsl \
+	+FTTR_NPU&&FTTR_PLATFORM_H3C_HM2004_DU:airoha-en7581-npu-firmware \
+	$(FTTR_PPE_DEPENDS) \
+	+FTTR_NPU&&FTTR_PLATFORM_FIBERHOME_AN4475_G2:airoha-en7581-mt7996-npu-firmware \
+	+ip-full +kmod-nft-bridge +libuci +uci +ubus +firewall4 +dnsmasq
 endef
 
 define Package/openwrt-fttr/description
